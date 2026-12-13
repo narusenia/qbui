@@ -31,6 +31,35 @@ macro Icon icon(value) {
 	$endif
 }
 
+<* Color and opacity of one icon fill or stroke. *>
+struct IconPaint @private {
+	bool use_current; // true = tinted by the element's style.color
+	Color color; // explicit RGBA when !use_current
+	float opacity; // 0.0..=1.0 effective alpha multiplier
+}
+
+fn bool icon_paint_eq(IconPaint a, IconPaint b) @private {
+	if (a.use_current != b.use_current) return false;
+	if (math::abs(a.opacity - b.opacity) > 0.002f) return false;
+	if (!a.use_current) {
+		return a.color.r == b.color.r && a.color.g == b.color.g && a.color.b == b.color.b && a.color.a == b.color.a;
+	}
+	return true;
+}
+
+<* One draw operation (a shape's fill or stroke) belonging to a paint layer. *>
+struct IconOp @private {
+	uint shape_idx;
+	bool is_stroke;
+}
+
+<* A contiguous paint run of shapes sharing one color/opacity, rasterized into one atlas entry. *>
+struct IconLayer @private {
+	IconPaint paint;
+	uint op_start;
+	uint op_end;
+}
+
 <* One `<path>` of an icon, in the units of its view box. *>
 struct IconShape @private {
 	Path path;
@@ -38,13 +67,19 @@ struct IconShape @private {
 	bool filled;
 	bool stroked;
 	float stroke_width;
+	IconPaint fill_paint;
+	IconPaint stroke_paint;
+	float group_opacity;
 }
 
 <* An icon's shapes and the part of their plane it shows. *>
 struct IconData {
 	uint id;
 	float[4] view_box; // x, y, width, height
+	bool multicolor; // true when any drawn fill/stroke uses an explicit color or opacity < 1
 	List{IconShape} shapes;
+	List{IconOp} ops;
+	List{IconLayer} layers;
 }
 
 <*
@@ -78,9 +113,11 @@ enum IconName : (String svg) {
 
 <*
  Read an icon from SVG text: the `viewBox` of `<svg>` and every `<path>`, `<circle>`, `<ellipse>`, `<rect>`, `<line>`,
- `<polyline>` and `<polygon>`, with `fill` (`none` or not), `fill-rule`, `stroke` and `stroke-width` on the shape, a
- `<g>` around it or the `<svg>`. Colors are ignored; the icon is drawn in its style's color.
- The icon lives until the App is freed.
+ `<polyline>` and `<polygon>`, with `fill` (`none`, `currentColor`, `#RGB`, `#RRGGBB`, `#RRGGBBAA`, `white`, `black`,
+ `transparent`), `fill-rule`, `stroke`, `stroke-width`, `opacity`, `fill-opacity` and `stroke-opacity` on the shape,
+ a `<g>` around it or the `<svg>`. Monochrome `currentColor` icons draw in one pass using the element's style color;
+ icons with explicit hex colors or partial opacity render each color layer in SVG paint order while scaling fixed
+ layers by the element's alpha. The icon lives until the App is freed.
 *>
 fn Icon? App.icon(&self, String svg) {
 	IconData* data = parse_icon(self, svg);
@@ -127,6 +164,8 @@ fn void free_icons(App* self) @private {
 	foreach (data : self.icons) {
 		foreach (&shape : data.shapes) shape.path.free();
 		data.shapes.free();
+		data.ops.free();
+		data.layers.free();
 		alloc::free(self.allocator, data);
 	}
 	self.icons.free();
@@ -140,13 +179,24 @@ fn IconData* parse_icon(App* self, String svg) @private {
 	}
 	IconData* data = alloc::new(self.allocator, IconData);
 	data.shapes.init(self.allocator);
+	data.ops.init(self.allocator);
+	data.layers.init(self.allocator);
 	self.icons.push(data);
 	data.id = (uint)self.icons.len();
 
 	String root = tag(svg, "svg") ?? "";
 	data.view_box = view_box(root);
 	IconShape[GROUP_DEPTH] groups;
-	groups[0] = shape_style(root, { .filled = true, .stroke_width = 1 });
+	groups[0] = shape_style(
+		root,
+		{
+			.filled = true,
+			.stroke_width = 1,
+			.fill_paint = { .use_current = true, .opacity = 1 },
+			.stroke_paint = { .use_current = true, .opacity = 1 },
+			.group_opacity = 1,
+		}
+	);
 	sz depth = 1;
 	sz at = 0;
 	while (try start = svg[at..].index_of_char('<')) {
@@ -173,7 +223,38 @@ fn IconData* parse_icon(App* self, String svg) @private {
 			shape.path.free();
 		}
 	}
+	build_icon_layers(data);
 	return data;
+}
+
+fn void push_icon_op(IconData* data, IconPaint paint, uint shape_idx, bool is_stroke) @private {
+	if (paint.opacity <= 0.001f) return;
+	if (!paint.use_current || paint.opacity < 0.999f) data.multicolor = true;
+	uint op_idx = (uint)data.ops.len();
+	data.ops.push({ .shape_idx = shape_idx, .is_stroke = is_stroke });
+	if (data.layers.len() > 0) {
+		IconLayer* last = &data.layers[data.layers.len() - 1];
+		if (icon_paint_eq(last.paint, paint)) {
+			last.op_end = op_idx + 1;
+			return;
+		}
+	}
+	data.layers.push({ .paint = paint, .op_start = op_idx, .op_end = op_idx + 1 });
+}
+
+fn void build_icon_layers(IconData* data) @private {
+	foreach (i, &shape : data.shapes) {
+		if (shape.filled) {
+			IconPaint p = shape.fill_paint;
+			p.opacity = math::clamp(p.opacity * shape.group_opacity, 0.0f, 1.0f);
+			push_icon_op(data, p, (uint)i, false);
+		}
+		if (shape.stroked && shape.stroke_width > 0) {
+			IconPaint p = shape.stroke_paint;
+			p.opacity = math::clamp(p.opacity * shape.group_opacity, 0.0f, 1.0f);
+			push_icon_op(data, p, (uint)i, true);
+		}
+	}
 }
 
 const GROUP_DEPTH @private = 16;
@@ -299,13 +380,89 @@ fn float[4] view_box(String svg_tag) @private {
 	return { 0, 0, w > 0 ? w : 24, h > 0 ? h : 24 }; // a zero or negative size has nothing to scale from
 }
 
+fn int hex_digit(char c) @private {
+	if (c >= '0' && c <= '9') return (int)(c - '0');
+	if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+	if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+	return -1;
+}
+
+fn bool parse_hex_color(String s, Color* out) @private {
+	if (s.len < 4 || s[0] != '#') return false;
+	String h = s[1..];
+	if (h.len == 3 || h.len == 4) {
+		int r = hex_digit(h[0]);
+		int g = hex_digit(h[1]);
+		int b = hex_digit(h[2]);
+		int a = h.len == 4 ? hex_digit(h[3]) : 15;
+		if (r < 0 || g < 0 || b < 0 || a < 0) return false;
+		*out = { (char)(r * 17), (char)(g * 17), (char)(b * 17), (char)(a * 17) };
+		return true;
+	}
+	if (h.len == 6 || h.len == 8) {
+		int r0 = hex_digit(h[0]);
+		int r1 = hex_digit(h[1]);
+		int g0 = hex_digit(h[2]);
+		int g1 = hex_digit(h[3]);
+		int b0 = hex_digit(h[4]);
+		int b1 = hex_digit(h[5]);
+		int a0 = h.len == 8 ? hex_digit(h[6]) : 15;
+		int a1 = h.len == 8 ? hex_digit(h[7]) : 15;
+		if (r0 < 0 || r1 < 0 || g0 < 0 || g1 < 0 || b0 < 0 || b1 < 0 || a0 < 0 || a1 < 0) return false;
+		*out = { (char)(r0 * 16 + r1), (char)(g0 * 16 + g1), (char)(b0 * 16 + b1), (char)(a0 * 16 + a1) };
+		return true;
+	}
+	return false;
+}
+
+fn bool parse_svg_paint(String val, IconPaint* out) @private {
+	if (val == "none") return false;
+	if (val == "currentColor" || val == "currentcolor") {
+		out.use_current = true;
+		return true;
+	}
+	if (val == "transparent") {
+		out.use_current = false;
+		out.color = { 0, 0, 0, 0 };
+		return true;
+	}
+	if (val == "white") {
+		out.use_current = false;
+		out.color = { 255, 255, 255, 255 };
+		return true;
+	}
+	if (val == "black") {
+		out.use_current = false;
+		out.color = { 0, 0, 0, 255 };
+		return true;
+	}
+	Color parsed;
+	if (parse_hex_color(val, &parsed)) {
+		out.use_current = false;
+		out.color = parsed;
+		return true;
+	}
+	// Unknown color keywords fall back to currentColor so monochrome SVGs stay visible.
+	out.use_current = true;
+	return true;
+}
+
 // `inherited` with what the attributes of `tag_text` change.
 fn IconShape shape_style(String tag_text, IconShape inherited) @private {
 	IconShape s = inherited;
-	if (try fill = attr(tag_text, "fill")) s.filled = fill != "none";
+	if (try fill = attr(tag_text, "fill")) s.filled = parse_svg_paint(fill, &s.fill_paint);
 	if (try rule = attr(tag_text, "fill-rule")) s.rule = rule == "evenodd" ? EVEN_ODD : NONZERO;
-	if (try stroke = attr(tag_text, "stroke")) s.stroked = stroke != "none";
+	if (try stroke = attr(tag_text, "stroke")) s.stroked = parse_svg_paint(stroke, &s.stroke_paint);
 	if (try width = attr(tag_text, "stroke-width")) s.stroke_width = width.to_float() ?? 1;
+	if (try op = attr(tag_text, "opacity")) {
+		s.group_opacity = math::clamp(s.group_opacity * (op.to_float() ?? 1.0f), 0.0f, 1.0f);
+	}
+	if (try fop = attr(tag_text, "fill-opacity")) {
+		s.fill_paint.opacity = math::clamp(fop.to_float() ?? 1.0f, 0.0f, 1.0f);
+	}
+	if (try sop = attr(tag_text, "stroke-opacity")) {
+		s.stroke_paint.opacity = math::clamp(sop.to_float() ?? 1.0f, 0.0f, 1.0f);
+	}
 	return s;
 }
 
@@ -474,33 +631,102 @@ fn float[<2>] icon_size(Element* e, Fonts* fonts) @private {
 <* Empty pixels around an icon's bitmap, so strokes that touch its edge are not cut and sampling never reads past it. *>
 const int ICON_PAD = 1;
 
-<* The quad of an icon element, rasterizing the icon at its physical size the first time. *>
+<* The quad(s) of an icon element, rasterizing each color layer at its physical size on first use. *>
 fn void push_icon(Element* e, List{Quad}* out, Fonts* fonts, float scale, Clip clip) @private {
 	int w = (int)math::round(e.rect.w * scale);
 	int h = (int)math::round(e.rect.h * scale);
 	if (w <= 0 || h <= 0 || w > 0xffff || h > 0xffff) return;
-	ulong key = (ulong)1 << 63 | (ulong)e.icon.id << 32 | (ulong)w << 16 | (ulong)h;
-	text::AtlasGlyph? g = fonts.atlas.find(key);
-	if (catch g) {
-		@pool() {
-			g = fonts.atlas.put(key, rasterize_icon(e.icon, w, h, tmem));
-		};
-	}
-	if (catch g) return;
-	if (!g.width) return;
-
+	Color base = e.text_color(default_color(fonts));
 	float x = math::round(e.rect.x * scale) - ICON_PAD;
 	float y = math::round(e.rect.y * scale) - ICON_PAD;
-	push_clipped(
-		out,
-		{
-			.bounds = { x / scale, y / scale, g.width / scale, g.height / scale },
-			.background = to_float(e.text_color(default_color(fonts))),
-			.params = { 0, 0, 0, 1 },
-			.uv = { g.x, g.y, g.width, g.height },
-		},
-		clip
-	);
+
+	if (!e.icon.multicolor) {
+		ulong key = (ulong)1 << 63 | (ulong)e.icon.id << 32 | (ulong)w << 16 | (ulong)h;
+		text::AtlasGlyph? g = fonts.atlas.find(key);
+		if (catch g) {
+			@pool() {
+				g = fonts.atlas.put(key, rasterize_icon(e.icon, w, h, tmem));
+			};
+		}
+		if (catch g) return;
+		if (!g.width) return;
+
+		push_clipped(
+			out,
+			{
+				.bounds = { x / scale, y / scale, g.width / scale, g.height / scale },
+				.background = to_float(base),
+				.params = { 0, 0, 0, 1 },
+				.uv = { g.x, g.y, g.width, g.height },
+			},
+			clip
+		);
+		return;
+	}
+
+	float base_alpha = (float)base.a / 255.0f;
+	foreach (li, &layer : e.icon.layers) {
+		ulong layer_id = (((ulong)e.icon.id << 6) | ((ulong)li & 0x3f)) & 0x3fffffff;
+		ulong key = ((ulong)3 << 62) | (layer_id << 32) | ((ulong)w << 16) | (ulong)h;
+		text::AtlasGlyph? g = fonts.atlas.find(key);
+		if (catch g) {
+			@pool() {
+				g = fonts.atlas.put(key, rasterize_icon_layer(e.icon, layer, w, h, tmem));
+			};
+		}
+		if (catch g) continue;
+		if (!g.width) continue;
+
+		Color c = layer.paint.use_current ? base : layer.paint.color;
+		float eff_a = layer.paint.use_current ? (float)base.a * layer.paint.opacity
+			: (float)c.a * layer.paint.opacity * base_alpha;
+		c.a = (char)math::clamp(math::round(eff_a), 0.0f, 255.0f);
+		if (!c.a) continue;
+
+		push_clipped(
+			out,
+			{
+				.bounds = { x / scale, y / scale, g.width / scale, g.height / scale },
+				.background = to_float(c),
+				.params = { 0, 0, 0, 1 },
+				.uv = { g.x, g.y, g.width, g.height },
+			},
+			clip
+		);
+	}
+}
+
+<* Rasterizes one color layer of a multicolor icon into a coverage bitmap. *>
+fn text::Bitmap rasterize_icon_layer(IconData* icon, IconLayer* layer, int w, int h, Allocator allocator) @private {
+	uint bw = (uint)(w + 2 * ICON_PAD);
+	uint bh = (uint)(h + 2 * ICON_PAD);
+	char[] pixels = alloc::new_array(allocator, char, (sz)bw * bh);
+	float[4] box = icon.view_box;
+	float k = math::min(w / box[2], h / box[3]);
+	float[<2>] offset = {
+		ICON_PAD + (w - box[2] * k) / 2 - box[0] * k,
+		ICON_PAD + (h - box[3] * k) / 2 - box[1] * k,
+	};
+
+	@pool() {
+		char[] coverage = mem::temp_array(char, pixels.len);
+		for (uint oi = layer.op_start; oi < layer.op_end; oi++) {
+			IconOp op = icon.ops[oi];
+			IconShape* shape = &icon.shapes[op.shape_idx];
+			Polyline line;
+			line.init(tmem);
+			shape.path.flatten(&line, { k, k }, offset);
+			if (!op.is_stroke) {
+				add_coverage(&line, bw, bh, shape.rule, coverage, pixels);
+			} else if (shape.stroke_width > 0) {
+				Polyline outline;
+				outline.init(tmem);
+				line.stroke_outline(&outline, shape.stroke_width * k);
+				add_coverage(&outline, bw, bh, NONZERO, coverage, pixels);
+			}
+		}
+	};
+	return { .pixels = pixels, .width = bw, .height = bh };
 }
 
 <* The icon's coverage in `w` x `h` pixels with ICON_PAD around them, its view box fitted in and centered. *>

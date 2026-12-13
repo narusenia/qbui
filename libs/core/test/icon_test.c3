@@ -154,3 +154,57 @@ fn void every_lucide_icon_reads_into_shapes_inside_its_view_box() {
 		}
 	}
 }
+
+const String DUOTONE_ICON = `<svg viewBox="0 0 24 24" fill="none">
+  <rect x="4" y="4" width="16" height="16" fill="#4b80c4" fill-opacity="0.25"/>
+  <path stroke="currentColor" stroke-width="1.65" d="M4 4H20V20H4Z"/>
+  <circle cx="12" cy="12" r="3" fill="#5ca882"/>
+</svg>`;
+
+struct DuotoneView {
+	Icon icon;
+}
+
+fn void DuotoneView.render(&self, Cx* cx) {
+	cx.icon(self.icon, { .w = 24, .h = 24, .color = qbui::rgb(0xe0e0e4) });
+}
+
+fn void multicolor_svg_icons_emit_ordered_color_and_opacity_layers() {
+	App app;
+	app.init(mem);
+	defer app.free();
+
+	Icon ic = app.icon(DUOTONE_ICON)!!;
+	IconData* data = app.icons[(sz)ic.id - 1];
+	test::@check(data.multicolor);
+	test::eq(data.layers.len(), 3);
+	test::@check(
+		!data.layers[0].paint.use_current && data.layers[0].paint.color.r == 0x4b
+			&& data.layers[0].paint.color.g == 0x80
+			&& data.layers[0].paint.color.b == 0xc4
+	);
+	test::@check(math::abs(data.layers[0].paint.opacity - 0.25f) < 0.01f);
+	test::@check(data.layers[1].paint.use_current && math::abs(data.layers[1].paint.opacity - 1.0f) < 0.01f);
+	test::@check(
+		!data.layers[2].paint.use_current && data.layers[2].paint.color.r == 0x5c
+			&& data.layers[2].paint.color.g == 0xa8
+			&& data.layers[2].paint.color.b == 0x82
+	);
+
+	qbui::create{DuotoneView}(&app, { .icon = ic });
+	app.frame();
+	Element* root = app.root_tree();
+	@pool() {
+		qbui::layout(root, 40, 40, &app.fonts);
+		List{Quad} quads;
+		quads.tinit();
+		qbui::draw_list(root, &quads, null, &app.fonts, 2);
+		test::eq(quads.len(), 3);
+		// Layer 0: #4b80c4 at ~25% alpha
+		test::@check(math::abs(quads[0].background[3] - 0.25f) < 0.02f);
+		// Layer 1: currentColor (#e0e0e4) at 100% alpha
+		test::@check(math::abs(quads[1].background[0] - (float)0xe0 / 255.0f) < 0.02f);
+		// Layer 2: #5ca882 at 100% alpha
+		test::@check(math::abs(quads[2].background[1] - (float)0xa8 / 255.0f) < 0.02f);
+	};
+}
